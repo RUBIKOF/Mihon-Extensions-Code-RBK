@@ -10,15 +10,15 @@ import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
-import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.time.format.DateTimeFormatter
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 @Source
 abstract class SimplyHentai : KeiSource() {
@@ -42,9 +42,9 @@ abstract class SimplyHentai : KeiSource() {
             .select("article.object-container.manga-container")
             .mapNotNull(::mangaFromElement)
 
-        val hasNextPage = document
-            .select("a.btn.btn-default.icon-right[href]")
-            .any { it.text().trim().equals("Next", ignoreCase = true) }
+        val hasNextPage = document.selectFirst("link[rel=next][href]") != null ||
+            document.select("nav[data-testid=pagination] a[href]")
+                .any { it.text().trim().equals("Next", ignoreCase = true) }
 
         return MangasPage(
             mangas = mangas,
@@ -105,23 +105,12 @@ abstract class SimplyHentai : KeiSource() {
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         val sourceHost = baseUrl.toHttpUrl().host
+        if (url.host != sourceHost || url.pathSegments.size != 2) return null
 
-        if (url.host != sourceHost || url.pathSegments.size != 2) {
-            return null
-        }
-
-        val nextData = client
-            .get(url)
-            .extractNextJs<DetailNextDto>()
-            ?: return null
-
-        val detail = nextData.props.pageProps.manga
-
-        if (detail.language.slug != languageSlug) {
-            return null
-        }
-
-        return detail.toSManga()
+        val document = client.get(url).asJsoup()
+        if (document.selectFirst("a[href$=/all-pages]") == null) return null
+        if (!document.matchesLanguage()) return null
+        return document.toDetailManga(url.encodedPath)
     }
 
     override suspend fun fetchMangaUpdate(
@@ -130,98 +119,105 @@ abstract class SimplyHentai : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        if (!fetchDetails && !fetchChapters) {
-            return SMangaUpdate(
-                manga = manga,
-                chapters = chapters,
-            )
-        }
+        if (!fetchDetails && !fetchChapters) return SMangaUpdate(manga, chapters)
 
-        val nextData = client
-            .get(getMangaUrl(manga))
-            .extractNextJs<DetailNextDto>()
-            ?: return SMangaUpdate(
-                manga = manga,
-                chapters = chapters,
-            )
-
-        val detail = nextData.props.pageProps.manga
-
-        val updatedManga = if (fetchDetails) {
-            detail.toSManga()
+        val document = client.get(getMangaUrl(manga)).asJsoup()
+        val chapterLink = document.selectFirst("a[href$=/all-pages]")
+        val updatedManga = if (fetchDetails && chapterLink != null) {
+            document.toDetailManga(manga.url)
         } else {
             manga
         }
-
-        val updatedChapters = if (fetchChapters) {
-            listOf(detail.toSChapter())
+        val updatedChapters = if (fetchChapters && chapterLink != null) {
+            val chapterUrl = chapterLink.attr("href").substringBefore('?')
+            val pageCount = Regex("\\d+").find(chapterLink.text())?.value?.toIntOrNull()
+                ?: document.select("a[href*=/page/]").map { it.attr("href") }.distinct().size
+            listOf(
+                SChapter.create().apply {
+                    url = chapterUrl
+                    name = chapterName
+                    chapter_number = 1f
+                    scanlator = localizedPages(pageCount)
+                    date_upload = document.uploadDate()
+                },
+            )
         } else {
             chapters
         }
 
-        return SMangaUpdate(
-            manga = updatedManga,
-            chapters = updatedChapters,
-        )
+        return SMangaUpdate(updatedManga, updatedChapters)
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val nextData = client
-            .get(getChapterUrl(chapter))
-            .extractNextJs<AllPagesNextDto>()
-            ?: return emptyList()
-
-        val data = nextData.props.pageProps.data
-
-        return data.pages
-            .sortedBy { it.pageNum }
-            .mapIndexed { index, page ->
-                Page(
-                    index = index,
-                    imageUrl = page.sizes.full,
-                )
+        val document = client.get(getChapterUrl(chapter)).asJsoup()
+        val pages = document.select("a[href*=/page/] img[alt*=Page]")
+            .mapNotNull { img ->
+                val number = Regex("(?i)Page\\s*#\\s*(\\d+)")
+                    .find(img.attr("alt"))?.groupValues?.get(1)?.toIntOrNull()
+                    ?: return@mapNotNull null
+                val imageUrl = img.imageUrl() ?: return@mapNotNull null
+                number to imageUrl.replace("/small_thumb_", "/")
             }
+            .distinctBy { it.first }
+            .sortedBy { it.first }
+
+        return pages.mapIndexed { index, (_, url) -> Page(index = index, imageUrl = url) }
     }
 
-    private fun MangaDetailDto.toSManga(): SManga = SManga.create().apply {
-        url = "/${series.slug}/$slug"
-        title = this@toSManga.title
+    private fun Document.matchesLanguage(): Boolean {
+        val title = selectFirst("meta[property=og:title]")?.attr("content")
+            ?: title()
+        val expected = languageName
+        // Language is exposed in the page title: "... - Spanish - ...".
+        // Do not reject pages whose language is not exposed in that format.
+        val detected = title.split(" - ").drop(1).firstOrNull()
+        return detected == null || detected.equals(expected, ignoreCase = true)
+    }
 
-        val normalizedArtists = artists
-            .map { it.title.capitalizeName() }
+    private fun Document.toDetailManga(path: String): SManga = SManga.create().apply {
+        url = path
+        title = this@toDetailManga.selectFirst("h1")?.text()?.trim().orEmpty()
+            .ifBlank { this@toDetailManga.title().substringBefore(" - ") }
+        thumbnail_url = this@toDetailManga.selectFirst("meta[property=og:image]")
+            ?.attr("content")?.takeIf(String::isNotBlank)
+            ?.replace("/small_thumb_", "/giant_thumb_")
+        description = this@toDetailManga.selectFirst("article .description, .manga-description, .description-content")
+            ?.text()?.trim()?.takeIf(String::isNotBlank)
+        val artists = this@toDetailManga.creditNames("artists", "/artist/")
+        val groups = this@toDetailManga.creditNames("groups", "/group/")
+        if (artists.isNotEmpty()) {
+            author = artists.joinToString(", ")
+            artist = groups.filterNot { group ->
+                artists.any { it.equals(group, ignoreCase = true) }
+            }.joinToString(", ")
+        } else {
+            author = groups.joinToString(", ")
+            artist = ""
+        }
+        genre = this@toDetailManga
+            .select("[data-testid=label-group-tags] a[href^=/tag/]")
+            .map { it.text().trim() }
             .filter(String::isNotBlank)
             .distinct()
-
-        author = normalizedArtists
             .joinToString(", ")
-            .takeIf(String::isNotBlank)
-
-        artist = author
-
-        genre = tags
-            .map { it.title.trim() }
-            .filter(String::isNotBlank)
-            .distinct()
-            .joinToString(", ")
-            .takeIf(String::isNotBlank)
-
-        description = this@toSManga.description
-            ?.trim()
-            ?.takeIf(String::isNotBlank)
-
-        thumbnail_url = preview.sizes.giantThumb
-            .ifBlank { preview.sizes.thumb }
-
         status = SManga.COMPLETED
         initialized = true
     }
 
-    private fun MangaDetailDto.toSChapter(): SChapter = SChapter.create().apply {
-        url = "/${series.slug}/$slug/all-pages"
-        name = chapterName
-        chapter_number = 1f
-        scanlator = localizedPages(imageCount)
-        date_upload = DATE_FORMAT.tryParseDate(createdAt)
+    private fun Document.creditNames(group: String, pathPrefix: String): List<String> = select("[data-testid=label-group-$group] a[href^=$pathPrefix]")
+        .map { it.text().replace("#", "").capitalizeName() }
+        .filter(String::isNotBlank)
+        .distinctBy { it.lowercase(Locale.ROOT) }
+
+    private fun Document.uploadDate(): Long {
+        val raw = selectFirst("[data-testid=manga-uploaded] .font-bold")
+            ?.text()?.trim().orEmpty()
+        if (raw.isBlank()) return 0L
+        return runCatching {
+            SimpleDateFormat("MM/dd/yyyy", Locale.US).apply {
+                isLenient = false
+            }.parse(raw)?.time ?: 0L
+        }.getOrDefault(0L)
     }
 
     private fun SearchObjectDto.toSManga(): SManga = SManga.create().apply {
@@ -318,10 +314,6 @@ abstract class SimplyHentai : KeiSource() {
             raw.startsWith("http://") || raw.startsWith("https://") -> raw
             else -> absUrl(attribute).ifBlank { raw }
         }
-    }
-
-    private companion object {
-        val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
     }
 }
 
