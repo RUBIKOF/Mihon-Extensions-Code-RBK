@@ -265,15 +265,15 @@ abstract class Naisho : KeiSource() {
             "nl" -> "nl"
             "mn" -> "mn"
             "vi" -> "vn"
-            "mk" -> "mk"
+            //"mk" -> "mk"
             "pl" -> "pl"
             "hu" -> "hu"
             "no" -> "no"
             "id" -> "id"
-            "lt" -> "lt"
-            "sr" -> "rs"
+            //"lt" -> "lt"
+            //"sr" -> "rs"
             "fa" -> "ir"
-            "hr" -> "hr"
+            //"hr" -> "hr"
             "cs" -> "cz"
             "sk" -> "sk"
             "ro" -> "ro"
@@ -290,7 +290,7 @@ abstract class Naisho : KeiSource() {
             "is" -> "is"
             "jv" -> "jv"
             "km" -> "kh"
-            "sl" -> "si"
+            //"sl" -> "si"
             else -> null
         }
 
