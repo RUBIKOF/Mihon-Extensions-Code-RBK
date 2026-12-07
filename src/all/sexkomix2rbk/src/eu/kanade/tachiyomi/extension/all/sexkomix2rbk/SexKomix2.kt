@@ -216,9 +216,7 @@ abstract class SexKomix2 : KeiSource() {
             .eachText()
             .firstOrNull(DATE_REGEX::matches)
 
-        val pageCount = document
-            .select("img.gallery-img")
-            .size
+        val pageCount = document.readerImages().size
 
         return listOf(
             SChapter.create().apply {
@@ -233,8 +231,7 @@ abstract class SexKomix2 : KeiSource() {
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter)).asJsoup()
 
-        return document
-            .select("img.gallery-img")
+        return document.readerImages()
             .mapIndexedNotNull { index, image ->
                 image.imageUrl()
                     ?.takeIf(String::isNotBlank)
@@ -245,6 +242,10 @@ abstract class SexKomix2 : KeiSource() {
                         )
                     }
             }
+    }
+
+    private fun Document.readerImages() = select("img.gallery-img").ifEmpty {
+        select("#comix_pages_ul li a.fancybox[rel=group] img")
     }
 
     private val mangaPathPrefix: String

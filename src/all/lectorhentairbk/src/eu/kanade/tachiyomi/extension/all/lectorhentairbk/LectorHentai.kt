@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.all.lectorhentairbk
 
+import android.util.Base64
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
@@ -7,15 +8,21 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.lib.unpacker.Unpacker
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
 import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 @Source
 abstract class LectorHentai : KeiSource() {
@@ -312,23 +319,43 @@ abstract class LectorHentai : KeiSource() {
         chapter: SChapter,
     ): List<Page> {
         val response = client.get(getChapterUrl(chapter))
-        val html = response.body.string()
+        val readerUrl = response.request.url
+        val document = Jsoup.parse(response.body.string(), readerUrl.toString())
+        val scripts = document.select("script").map(Element::data).map { script ->
+            if (script.contains("eval(function(p,a,c,k,e,")) Unpacker.unpack(script) else script
+        }
 
-        val imagesBlock = imagesRegex
-            .find(html)
-            ?.groupValues
-            ?.get(1)
-            ?: return emptyList()
+        val payload = scripts.firstNotNullOfOrNull { readerBlobRegex.find(it)?.groupValues?.get(1) }
+        val images = if (payload != null) {
+            decodeReaderImages(JSONObject(payload))
+        } else {
+            scripts.firstNotNullOfOrNull { imagesRegex.find(it)?.groupValues?.get(1) }
+                ?.let(::JSONArray)
+                ?: JSONArray()
+        }
 
-        return imageUrlRegex
-            .findAll(imagesBlock)
-            .mapIndexed { index, match ->
-                Page(
-                    index = index,
-                    imageUrl = normalizeUrl(match.groupValues[1]),
-                )
-            }
-            .toList()
+        val imageUrls = (0 until images.length()).mapNotNull { index ->
+            val value = images.optString(index).trim()
+            if (value.isBlank()) return@mapNotNull null
+            readerUrl.resolve(value)
+                ?.takeUnless { it.encodedPath == "/assets/img/readerarea.svg" }
+                ?.toString()
+        }
+        check(imageUrls.isNotEmpty()) { "LectorHentai: no se encontraron imágenes del capítulo." }
+
+        return imageUrls.mapIndexed { index, imageUrl ->
+            Page(index, url = readerUrl.toString(), imageUrl = imageUrl)
+        }
+    }
+
+    private fun decodeReaderImages(payload: JSONObject): JSONArray {
+        val key = Base64.decode(payload.getString("k"), Base64.DEFAULT)
+        val iv = Base64.decode(payload.getString("iv"), Base64.DEFAULT)
+        val ciphertext = Base64.decode(payload.getString("c"), Base64.DEFAULT)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+        }
+        return JSONObject(cipher.doFinal(ciphertext).toString(Charsets.UTF_8)).getJSONArray("p")
     }
 
     private fun normalizeUrl(url: String): String = when {
@@ -417,12 +444,10 @@ abstract class LectorHentai : KeiSource() {
 
     private companion object {
         val imagesRegex = Regex(
-            """"images"\s*:\s*\[(.*?)]""",
+            """"images"\s*:\s*(\[(?:"(?:[^"\\]|\\.)*"|[^"\]])*\])""",
             RegexOption.DOT_MATCHES_ALL,
         )
 
-        val imageUrlRegex = Regex(
-            """["']((?:https?:)?//[^"']+)["']""",
-        )
+        val readerBlobRegex = Regex("""ReaderBlob\.start\(\s*(\{[^}]+\})\s*\)""")
     }
 }
