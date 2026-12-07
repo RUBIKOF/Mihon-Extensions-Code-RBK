@@ -13,9 +13,9 @@ keiyoushi {
     val languages = listOf(
         "all", "ja", "en", "ko", "ru", "zh", "fr", "it", "es", "pt",
         "de", "th", "ar", "tr", "he", "tl", "uk", "bg", "nl", "mn",
-        "vi", /*"mk",*/ "pl", "hu", "no", "id", /*"lt",*/ "sr", "fa",/* "hr",*/
+        "vi", "pl", "hu", "no", "id", "sr", "fa",
         "cs", "sk", "ro", "fi", "el", "sv", "la", "sq", "my", "ca",
-        "da", "et", "hi", "is", "jv", /*"km", "sl",*/
+        "da", "et", "hi", "is", "jv",
     )
 
     languages.forEach {
