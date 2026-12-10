@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.all.porncomicrbk
 
+import android.util.LruCache
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -36,6 +38,8 @@ abstract class PornComic : KeiSource() {
             .followRedirects(false)
             .build()
     }
+
+    private val searchPages = LruCache<Pair<String, Int>, HttpUrl>(64)
 
     private val languageSlug: String?
         get() = when (lang) {
@@ -174,120 +178,89 @@ abstract class PornComic : KeiSource() {
             )
         }
 
-        val encodedQuery = java.net.URLEncoder
-            .encode(cleanQuery, Charsets.UTF_8.name())
-            .replace("+", "%20")
-
-        val entryUrl = "$baseUrl/q/$encodedQuery-1.html"
-
-        val tokenizedUrl = noRedirectClient
-            .get(
-                entryUrl,
-                ensureSuccess = false,
-            )
-            .use { response ->
-                if (response.code !in 300..399) {
-                    error("Search redirect failed: HTTP ${response.code}")
-                }
-
-                response
-                    .header("Location")
-                    ?.replace(" ", "%20")
-                    ?: error("Search redirect did not return Location")
-            }
-
-        val targetUrl = if (page <= 1) {
-            tokenizedUrl
-        } else {
-            SEARCH_PAGE_REGEX.replace(tokenizedUrl) { match ->
-                "-$page-${match.groupValues[1]}.html"
-            }
+        val base = baseUrl.toHttpUrl()
+        val entryUrl = base.newBuilder()
+            .addPathSegment("q")
+            .addPathSegment("$cleanQuery-1.html")
+            .build()
+        var currentPage = page.coerceAtLeast(1)
+        var target = searchPages.get(cleanQuery to currentPage) ?: entryUrl.also {
+            currentPage = 1
         }
 
-        val html = runWebView<String>(
-            timeout = 60.seconds,
-        ) {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            blockImages = false
-
-            poll(500.milliseconds) {
-                evaluateJs(
-                    "document.querySelectorAll('ul#list > li').length.toString()",
-                ) { count ->
-                    if (count.trim('"').toIntOrNull()?.let { it > 0 } != true) {
-                        return@evaluateJs
-                    }
-
-                    evaluateJs(
-                        "document.documentElement.outerHTML",
-                    ) { pageHtml ->
-                        val decodedHtml = runCatching {
-                            Json.decodeFromString<String>(pageHtml)
-                        }.getOrElse {
-                            pageHtml
-                                .removePrefix("\"")
-                                .removeSuffix("\"")
-                        }
-
-                        resolve(decodedHtml)
-                    }
+        while (true) {
+            val document = loadSearchDocument(target)
+            val next = document.select(".page a[href], .bigpage a[href]")
+                .firstOrNull { link ->
+                    link.text() == (currentPage + 1).toString() ||
+                        link.text().equals("Next", ignoreCase = true)
                 }
+                ?.absUrl("href")
+                ?.toHttpUrlOrNull()
+                ?.takeUnless { it == target }
+
+            if (next != null) {
+                searchPages.put(cleanQuery to (currentPage + 1), next)
+            } else {
+                searchPages.remove(cleanQuery to (currentPage + 1))
             }
 
-            loadUrl(targetUrl)
+            if (currentPage >= page) {
+                return MangasPage(
+                    mangas = document.select("ul#list > li")
+                        .mapNotNull(::listingMangaFromElement)
+                        .filterNot { manga ->
+                            val path = base.resolve(manga.url)?.encodedPath.orEmpty()
+                            path.startsWith("/gif/") || path.startsWith("/video/")
+                        },
+                    hasNextPage = next != null,
+                )
+            }
+            target = next ?: return MangasPage(emptyList(), false)
+            currentPage++
         }
-
-        val document = Jsoup.parse(
-            html,
-            targetUrl,
-        )
-
-        val mangas = document
-            .select("ul#list > li")
-            .mapNotNull(::searchMangaFromElement)
-
-        val hasNextPage = document
-            .select(".page a[href], .bigpage a[href]")
-            .map { it.attr("href") }
-            .any { href ->
-                SEARCH_RESULT_PAGE_REGEX
-                    .find(href)
-                    ?.groupValues
-                    ?.getOrNull(1)
-                    ?.toIntOrNull() == page + 1
-            }
-
-        return MangasPage(
-            mangas = mangas,
-            hasNextPage = hasNextPage,
-        )
     }
 
-    private fun searchMangaFromElement(element: Element): SManga? {
-        val link = element.selectFirst("a.title[href]")
-            ?: element.selectFirst("span > a[href]")
-            ?: return null
+    private suspend fun loadSearchDocument(url: HttpUrl): Document {
+        if (url.host != baseUrl.toHttpUrl().host) return loadSearchWebView(url)
 
-        val href = link.attr("abs:href")
-            .ifBlank { link.attr("href") }
-            .let { raw ->
-                when {
-                    raw.startsWith("http") -> raw
-                    raw.startsWith("/") -> "$baseUrl$raw"
-                    else -> raw
-                }
-            }
-
-        val title = cleanTitle(link.text())
-
-        if (href.isBlank() || title.isBlank()) return null
-
-        return SManga.create().apply {
-            this.title = title
-            setUrlWithoutDomain(href)
-            thumbnail_url = normalizeThumbnailUrl(element.imageUrl())
+        val destination = noRedirectClient.get(url, ensureSuccess = false).use { response ->
+            if (response.isSuccessful) return response.asJsoup()
+            check(response.isRedirect) { "Search failed: HTTP ${response.code}" }
+            response.header("Location")?.let(response.request.url::resolve)
+                ?: error("Search redirect did not return a valid Location")
         }
+
+        return if (destination.host == url.host) {
+            client.get(destination).asJsoup()
+        } else {
+            // Let the WebView follow the search redirect with its own browser session.
+            loadSearchWebView(url)
+        }
+    }
+
+    private suspend fun loadSearchWebView(url: HttpUrl): Document = runWebView(
+        timeout = 60.seconds,
+    ) {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        blockImages = false
+
+        poll(500.milliseconds) {
+            evaluateJs(
+                """
+                document.readyState === 'complete' && document.querySelector('ul#list')
+                    ? [location.href, document.documentElement.outerHTML]
+                    : null
+                """.trimIndent(),
+            ) { snapshot ->
+                if (snapshot == "null") return@evaluateJs
+                val (finalUrl, html) = Json.decodeFromString<List<String>>(snapshot)
+                resolve(Jsoup.parse(html, finalUrl))
+            }
+        }
+
+        loadUrl(url.toString())
     }
 
     override fun getFilterList(data: JsonElement?): FilterList = Filters.getFilterList()
@@ -611,12 +584,6 @@ abstract class PornComic : KeiSource() {
 
         val MANGA_PAGE_SUFFIX_REGEX =
             Regex("""-\d+\.html$""")
-
-        val SEARCH_PAGE_REGEX =
-            Regex("""-\d+-([a-fA-F0-9]{32})\.html$""")
-
-        val SEARCH_RESULT_PAGE_REGEX =
-            Regex("""-(\d+)-[a-fA-F0-9]{32}\.html$""")
 
         val BROKEN_THUMBNAIL_REGEX =
             Regex("""^(https?://[^/]+)/re/(eh|nh2?)/(\d+)/thumb_500_425_(.+)$""")
