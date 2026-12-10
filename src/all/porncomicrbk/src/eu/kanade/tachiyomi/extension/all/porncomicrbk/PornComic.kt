@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.all.porncomicrbk
 
+import android.util.Log
 import android.util.LruCache
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
@@ -188,8 +189,14 @@ abstract class PornComic : KeiSource() {
             currentPage = 1
         }
 
+        logSearch("Inicio: consulta=«$cleanQuery», página=$page")
         while (true) {
-            val document = loadSearchDocument(target)
+            val document = try {
+                loadSearchDocument(target)
+            } catch (error: Exception) {
+                logSearch("Carga interrumpida: ${error.javaClass.simpleName}")
+                throw error
+            }
             val next = document.select(".page a[href], .bigpage a[href]")
                 .firstOrNull { link ->
                     link.text() == (currentPage + 1).toString() ||
@@ -206,13 +213,21 @@ abstract class PornComic : KeiSource() {
             }
 
             if (currentPage >= page) {
+                val entries = document.select("ul#list > li")
+                val parsed = entries.mapNotNull(::listingMangaFromElement)
+                val mangas = parsed.filterNot { manga ->
+                    val path = base.resolve(manga.url)?.encodedPath.orEmpty()
+                    path.startsWith("/gif/") || path.startsWith("/video/")
+                }
+                logSearch(
+                    "Resultado: URL=${document.location().toHttpUrlOrNull()?.diagnosticLocation()}, " +
+                        "página=$currentPage, lista=${document.selectFirst("ul#list") != null}, " +
+                        "entradas=${entries.size}, válidas=${parsed.size}, " +
+                        "descartadas por GIF/video=${parsed.size - mangas.size}, finales=${mangas.size}, " +
+                        "siguiente=${next != null}",
+                )
                 return MangasPage(
-                    mangas = document.select("ul#list > li")
-                        .mapNotNull(::listingMangaFromElement)
-                        .filterNot { manga ->
-                            val path = base.resolve(manga.url)?.encodedPath.orEmpty()
-                            path.startsWith("/gif/") || path.startsWith("/video/")
-                        },
+                    mangas = mangas,
                     hasNextPage = next != null,
                 )
             }
@@ -221,18 +236,28 @@ abstract class PornComic : KeiSource() {
         }
     }
 
+    private fun logSearch(message: String) {
+        if (lang == "pl") Log.d("PornComicSearch", message)
+    }
+
+    private fun HttpUrl.diagnosticLocation(): String = "$scheme://$host:$port$encodedPath"
+
     private suspend fun loadSearchDocument(url: HttpUrl): Document {
         if (url.host != baseUrl.toHttpUrl().host) return loadSearchWebView(url)
 
         val destination = noRedirectClient.get(url, ensureSuccess = false).use { response ->
+            logSearch("HTTP inicial: código=${response.code}, URL=${response.request.url.diagnosticLocation()}")
             if (response.isSuccessful) return response.asJsoup()
             check(response.isRedirect) { "Search failed: HTTP ${response.code}" }
             response.header("Location")?.let(response.request.url::resolve)
                 ?: error("Search redirect did not return a valid Location")
         }
 
+        logSearch("Redirección: destino=${destination.diagnosticLocation()}")
         return if (destination.host == url.host) {
-            client.get(destination).asJsoup()
+            client.get(destination).also { response ->
+                logSearch("HTTP final: código=${response.code}, URL=${response.request.url.diagnosticLocation()}")
+            }.asJsoup()
         } else {
             // Let the WebView follow the search redirect with its own browser session.
             loadSearchWebView(url)
@@ -242,6 +267,7 @@ abstract class PornComic : KeiSource() {
     private suspend fun loadSearchWebView(url: HttpUrl): Document = runWebView(
         timeout = 60.seconds,
     ) {
+        logSearch("WebView inicial: URL=${url.diagnosticLocation()}")
         javaScriptEnabled = true
         domStorageEnabled = true
         blockImages = false
@@ -256,6 +282,7 @@ abstract class PornComic : KeiSource() {
             ) { snapshot ->
                 if (snapshot == "null") return@evaluateJs
                 val (finalUrl, html) = Json.decodeFromString<List<String>>(snapshot)
+                logSearch("WebView final: URL=${finalUrl.toHttpUrlOrNull()?.diagnosticLocation()}")
                 resolve(Jsoup.parse(html, finalUrl))
             }
         }
